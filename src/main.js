@@ -1,11 +1,54 @@
-import { Client, Databases, Query } from 'node-appwrite';
+
+import { Client, Account, Databases, Query } from 'node-appwrite';
 import { AccessToken } from 'livekit-server-sdk';
 
-export default async ({ req, res, error }) => {
+export default async ({ req, res, log, error }) => {
   try {
+    const endpoint = (
+      process.env.APPWRITE_ENDPOINT ||
+      'http://host.docker.internal/v1'
+    ).replace(/\/+$/, '');
+
+    const projectId = process.env.APPWRITE_PROJECT_ID;
+    const apiKey = process.env.APPWRITE_API_KEY;
+    const databaseId = process.env.APPWRITE_DATABASE_ID;
+
+    const liveClassesCollectionId =
+      process.env.APPWRITE_LIVE_CLASSES_COLLECTION_ID || 'live_classes';
+
+    const enrollmentsCollectionId =
+      process.env.APPWRITE_ENROLLMENTS_COLLECTION_ID || 'enrollments';
+
+    const livekitApiKey = process.env.LIVEKIT_API_KEY;
+    const livekitApiSecret = process.env.LIVEKIT_API_SECRET;
+
+    log(`Appwrite endpoint: ${endpoint}`);
+    log(`Project ID available: ${Boolean(projectId)}`);
+    log(`API key available: ${Boolean(apiKey)}`);
+
+    if (!projectId) {
+      throw new Error('Appwrite Project ID is missing.');
+    }
+
+    if (!apiKey) {
+      throw new Error('APPWRITE_API_KEY is missing.');
+    }
+
+    if (!databaseId) {
+      throw new Error('APPWRITE_DATABASE_ID is missing.');
+    }
+
+    if (!livekitApiKey || !livekitApiSecret) {
+      throw new Error('LiveKit credentials are missing.');
+    }
+
     const jwt = req.headers['x-appwrite-user-jwt'];
+
     if (!jwt) {
-      return res.json({ error: 'Missing user session JWT' }, 401);
+      return res.json(
+        { error: 'User session JWT is missing.' },
+        401
+      );
     }
 
     const body =
@@ -14,60 +57,65 @@ export default async ({ req, res, error }) => {
         : req.body || {};
 
     const { liveClassId, participantName } = body;
+
     if (!liveClassId) {
-      return res.json({ error: 'liveClassId is required' }, 400);
+      return res.json(
+        { error: 'liveClassId is required.' },
+        400
+      );
     }
 
-    const endpoint = process.env.APPWRITE_ENDPOINT;
-    const projectId = process.env.APPWRITE_PROJECT_ID;
+    // Authenticated user client
+    const userClient = new Client()
+      .setEndpoint(endpoint)
+      .setProject(projectId)
+      .setJWT(jwt)
+      .addHeader('Host', 'localhost');
 
-    // Verify caller identity using their session JWT
-    const accountRes = await fetch(`${endpoint}/account`, {
-      headers: {
-        'X-Appwrite-Project': projectId,
-        'X-Appwrite-JWT': jwt,
-      },
-    });
-
-    if (!accountRes.ok) {
-      return res.json({ error: 'Invalid session' }, 401);
-    }
-
-    const user = await accountRes.json();
-
-    // Server-side DB verification
+    // Server-side client for reading classroom and enrollment documents
     const adminClient = new Client()
       .setEndpoint(endpoint)
       .setProject(projectId)
-      .setKey(process.env.APPWRITE_API_KEY);
+      .setKey(apiKey)
+      .addHeader('Host', 'localhost');
 
+    const account = new Account(userClient);
     const databases = new Databases(adminClient);
-    const dbId = process.env.APPWRITE_DATABASE_ID;
 
+    const user = await account.get();
+
+    log(`Authenticated user: ${user.$id}`);
+
+    // Verify the classroom
     const liveClass = await databases.getDocument(
-      dbId,
-      process.env.APPWRITE_LIVE_CLASSES_COLLECTION_ID || 'live_classes',
+      databaseId,
+      liveClassesCollectionId,
       liveClassId
     );
 
     if (liveClass.status !== 'live') {
-      return res.json({ error: 'Class has already ended' }, 403);
+      return res.json(
+        { error: 'This class is no longer live.' },
+        403
+      );
     }
 
-    const isLecturer =
-      liveClass.lecturerId === user.$id ||
-      (Array.isArray(user.labels) && user.labels.includes('lecturer'));
+    if (!liveClass.roomName) {
+      return res.json(
+        { error: 'Live class room name is missing.' },
+        400
+      );
+    }
 
-    let canPublish = false;
-    let role = 'listener';
+    const isLecturer = liveClass.lecturerId === user.$id;
 
-    if (isLecturer) {
-      canPublish = true;
-      role = 'lecturer';
-    } else {
+    let role = 'student';
+
+    // Students must be enrolled in the course.
+    if (!isLecturer) {
       const enrollments = await databases.listDocuments(
-        dbId,
-        process.env.APPWRITE_ENROLLMENTS_COLLECTION_ID || 'enrollments',
+        databaseId,
+        enrollmentsCollectionId,
         [
           Query.equal('studentId', user.$id),
           Query.equal('courseId', liveClass.courseId),
@@ -76,22 +124,39 @@ export default async ({ req, res, error }) => {
       );
 
       if (enrollments.documents.length === 0) {
-        return res.json({ error: 'Not enrolled in this course' }, 403);
+        return res.json(
+          { error: 'You are not enrolled in this course.' },
+          403
+        );
       }
+    } else {
+      role = 'lecturer';
     }
 
-    const at = new AccessToken(
-      process.env.LIVEKIT_API_KEY,
-      process.env.LIVEKIT_API_SECRET,
+    /*
+     * Both lecturers and enrolled students can publish audio.
+     * Application-level lecturer approval is still enforced
+     * inside AudioClassroom.
+     *
+     * Students do not receive roomAdmin privileges.
+     */
+    const canPublish = true;
+
+    const accessToken = new AccessToken(
+      livekitApiKey,
+      livekitApiSecret,
       {
         identity: user.$id,
         name: participantName || user.name || 'Participant',
-        metadata: JSON.stringify({ role, courseId: liveClass.courseId }),
+        metadata: JSON.stringify({
+          role,
+          courseId: liveClass.courseId,
+        }),
         ttl: '2h',
       }
     );
 
-    at.addGrant({
+    accessToken.addGrant({
       roomJoin: true,
       room: liveClass.roomName,
       canSubscribe: true,
@@ -100,10 +165,31 @@ export default async ({ req, res, error }) => {
       roomAdmin: isLecturer,
     });
 
-    const token = await at.toJwt();
-    return res.json({ token, roomName: liveClass.roomName, role, canPublish });
+    const token = await accessToken.toJwt();
+
+    log(
+      `LiveKit token generated for ${user.$id}. ` +
+      `Role: ${role}. Can publish: ${canPublish}`
+    );
+
+    return res.json({
+      token,
+      roomName: liveClass.roomName,
+      role,
+      canPublish,
+    });
   } catch (err) {
-    error(err?.message || 'Token generation failed');
-    return res.json({ error: 'Failed to issue LiveKit token' }, 500);
+    const message =
+      err instanceof Error ? err.message : String(err);
+
+    error(`LiveKit Function Error: ${message}`);
+
+    return res.json(
+      {
+        error: 'Failed to generate LiveKit token.',
+        details: message,
+      },
+      500
+    );
   }
 };

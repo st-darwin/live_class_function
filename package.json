@@ -1,0 +1,12 @@
+{
+  "name": "lectcore-livekit-function",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "livekit-server-sdk": "^2.9.0",
+    "node-appwrite": "^14.0.0"
+  }
+}
